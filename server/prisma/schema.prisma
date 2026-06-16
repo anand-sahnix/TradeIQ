@@ -1,0 +1,410 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// USERS & AUTH
+// ============================================================
+
+model User {
+  id            String    @id @default(uuid())
+  email         String    @unique
+  passwordHash  String?
+  googleId      String?   @unique
+  name          String
+  avatarUrl     String?
+  role          UserRole  @default(USER)
+  isVerified    Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  profile       UserProfile?
+  subscription  Subscription?
+  trades        Trade[]
+  strategies    Strategy[]
+  goals         Goal[]
+  journalEntries JournalEntry[]
+  aiReports     AiReport[]
+  refreshTokens RefreshToken[]
+  passwordResets PasswordReset[]
+  auditLogs     AuditLog[]
+
+  @@map("users")
+}
+
+enum UserRole {
+  USER
+  ADMIN
+  SUPER_ADMIN
+}
+
+model UserProfile {
+  id              String   @id @default(uuid())
+  userId          String   @unique
+  bio             String?
+  tradingStyle    String?
+  preferredMarket String?
+  timezone        String   @default("UTC")
+  currency        String   @default("INR")
+  startingCapital Decimal? @db.Decimal(15, 2)
+  currentCapital  Decimal? @db.Decimal(15, 2)
+  riskPerTrade    Decimal? @db.Decimal(5, 2)
+  maxDailyLoss    Decimal? @db.Decimal(15, 2)
+  maxDrawdown     Decimal? @db.Decimal(5, 2)
+  notifyEmail     Boolean  @default(true)
+  notifyWeekly    Boolean  @default(true)
+  notifyMonthly   Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_tokens")
+}
+
+model PasswordReset {
+  id        String   @id @default(uuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("password_resets")
+}
+
+// ============================================================
+// SUBSCRIPTIONS
+// ============================================================
+
+model SubscriptionPlan {
+  id              String   @id @default(uuid())
+  name            String   @unique
+  displayName     String
+  price           Decimal  @db.Decimal(10, 2)
+  currency        String   @default("INR")
+  billingCycle    BillingCycle
+  tradeLimit      Int?
+  features        Json
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+
+  subscriptions   Subscription[]
+
+  @@map("subscription_plans")
+}
+
+enum BillingCycle {
+  MONTHLY
+  YEARLY
+  LIFETIME
+}
+
+model Subscription {
+  id              String            @id @default(uuid())
+  userId          String            @unique
+  planId          String
+  status          SubscriptionStatus @default(ACTIVE)
+  startDate       DateTime
+  endDate         DateTime?
+  stripeCustomerId String?
+  stripeSubId     String?
+  cancelledAt     DateTime?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  user            User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan            SubscriptionPlan  @relation(fields: [planId], references: [id])
+
+  @@map("subscriptions")
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  CANCELLED
+  EXPIRED
+  TRIAL
+  PAUSED
+}
+
+// ============================================================
+// TRADES (Core)
+// ============================================================
+
+model Trade {
+  id              String      @id @default(uuid())
+  userId          String
+  symbol          String
+  market          Market
+  direction       Direction
+  status          TradeStatus @default(OPEN)
+
+  entryDate       DateTime
+  exitDate        DateTime?
+  entryPrice      Decimal     @db.Decimal(15, 6)
+  exitPrice       Decimal?    @db.Decimal(15, 6)
+  quantity        Decimal     @db.Decimal(15, 6)
+  positionSize    Decimal?    @db.Decimal(15, 2)
+
+  stopLoss        Decimal?    @db.Decimal(15, 6)
+  target          Decimal?    @db.Decimal(15, 6)
+  riskAmount      Decimal?    @db.Decimal(15, 2)
+  pnl             Decimal?    @db.Decimal(15, 2)
+  pnlPercent      Decimal?    @db.Decimal(10, 4)
+  rrRatio         Decimal?    @db.Decimal(8, 4)
+  charges         Decimal?    @db.Decimal(10, 2)
+  netPnl          Decimal?    @db.Decimal(15, 2)
+
+  strategyId      String?
+  setupType       String?
+  emotionBefore   Emotion?
+  emotionAfter    Emotion?
+  confidenceLevel Int?        // 1-10
+  notes           String?
+  lessonsLearned  String?
+  ruleViolations  String[]
+  tags            String[]
+
+  screenshots     TradeScreenshot[]
+  strategy        Strategy?   @relation(fields: [strategyId], references: [id], onDelete: SetNull)
+  user            User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  @@index([userId, entryDate])
+  @@index([userId, strategyId])
+  @@index([userId, symbol])
+  @@index([userId, market])
+  @@index([userId, status])
+  @@map("trades")
+}
+
+enum Market {
+  STOCKS
+  OPTIONS
+  FUTURES
+  FOREX
+  CRYPTO
+  COMMODITIES
+  INDICES
+}
+
+enum Direction {
+  LONG
+  SHORT
+}
+
+enum TradeStatus {
+  OPEN
+  CLOSED
+  PARTIAL
+  CANCELLED
+}
+
+enum Emotion {
+  CALM
+  CONFIDENT
+  ANXIOUS
+  FEARFUL
+  GREEDY
+  EXCITED
+  FRUSTRATED
+  NEUTRAL
+  FOMO
+  REVENGE
+}
+
+model TradeScreenshot {
+  id          String   @id @default(uuid())
+  tradeId     String
+  url         String
+  publicId    String
+  label       String?
+  createdAt   DateTime @default(now())
+
+  trade       Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+
+  @@map("trade_screenshots")
+}
+
+// ============================================================
+// STRATEGIES
+// ============================================================
+
+model Strategy {
+  id              String   @id @default(uuid())
+  userId          String
+  name            String
+  description     String?
+  setupConditions String?
+  timeframes      String[]
+  markets         String[]
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trades          Trade[]
+
+  @@unique([userId, name])
+  @@index([userId])
+  @@map("strategies")
+}
+
+// ============================================================
+// JOURNAL ENTRIES
+// ============================================================
+
+model JournalEntry {
+  id           String   @id @default(uuid())
+  userId       String
+  date         DateTime
+  title        String?
+  content      String
+  mood         Int?     // 1-10
+  marketOutlook String?
+  lessonsLearned String?
+  tags         String[]
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, date])
+  @@map("journal_entries")
+}
+
+// ============================================================
+// GOALS & CHALLENGES
+// ============================================================
+
+model Goal {
+  id             String     @id @default(uuid())
+  userId         String
+  type           GoalType
+  title          String
+  description    String?
+  targetValue    Decimal    @db.Decimal(15, 2)
+  currentValue   Decimal    @db.Decimal(15, 2) @default(0)
+  period         GoalPeriod
+  startDate      DateTime
+  endDate        DateTime
+  status         GoalStatus @default(ACTIVE)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  user           User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("goals")
+}
+
+enum GoalType {
+  PROFIT_TARGET
+  WIN_RATE
+  RISK_LIMIT
+  MAX_DAILY_LOSS
+  MAX_DRAWDOWN
+  TRADE_COUNT
+  CONSISTENCY
+}
+
+enum GoalPeriod {
+  DAILY
+  WEEKLY
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+enum GoalStatus {
+  ACTIVE
+  COMPLETED
+  FAILED
+  PAUSED
+}
+
+// ============================================================
+// AI REPORTS
+// ============================================================
+
+model AiReport {
+  id          String     @id @default(uuid())
+  userId      String
+  type        ReportType
+  title       String
+  content     Json
+  period      String
+  generatedAt DateTime   @default(now())
+
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@map("ai_reports")
+}
+
+enum ReportType {
+  WEEKLY
+  MONTHLY
+  CUSTOM
+  MISTAKE_ANALYSIS
+  PSYCHOLOGY
+}
+
+// ============================================================
+// ADMIN
+// ============================================================
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?
+  action     String
+  entity     String
+  entityId   String?
+  oldValue   Json?
+  newValue   Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([entity, entityId])
+  @@map("audit_logs")
+}
+
+model FeatureFlag {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  description String?
+  isEnabled   Boolean  @default(false)
+  allowedTiers String[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("feature_flags")
+}
