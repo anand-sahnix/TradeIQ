@@ -1,199 +1,137 @@
 import { Request, Response } from 'express';
-import prisma from '../lib/prisma';
+import { User } from '../models/User';
+import { RefreshToken } from '../models/RefreshToken';
 import {
-  hashPassword,
-  comparePasswords,
-  generateAccessToken,
-  generateRefreshToken,
-  verifyRefreshToken,
-  generateResetToken,
+  hashPassword, comparePasswords,
+  generateAccessToken, generateRefreshToken, verifyRefreshToken,
 } from '../lib/auth';
-import { AuthError, ConflictError, NotFoundError, ValidationError } from '../lib/errors';
+import { AuthError, ConflictError, NotFoundError } from '../lib/errors';
 import { AuthenticatedRequest } from '../middleware/auth';
 
-// ─── Register ────────────────────────────────────────────────────────────────
+const REFRESH_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+// ─── Register ─────────────────────────────────────────────────────────────────
 export const register = async (req: Request, res: Response): Promise<void> => {
   const { name, email, password } = req.body;
 
-  const existing = await prisma.user.findUnique({ where: { email } });
+  const existing = await User.findOne({ email: email.toLowerCase() });
   if (existing) throw new ConflictError('Email already registered');
 
   const passwordHash = await hashPassword(password);
 
-  const user = await prisma.user.create({
-    data: {
-      name,
-      email,
-      passwordHash,
-      profile: { create: {} },
-      subscription: {
-        create: {
-          planId: await getFreePlanId(),
-          status: 'ACTIVE',
-          startDate: new Date(),
-        },
-      },
-    },
-    select: { id: true, name: true, email: true, role: true, createdAt: true },
+  const user = await User.create({
+    name,
+    email,
+    passwordHash,
+    profile: {},
+    subscription: { plan: 'free', status: 'ACTIVE', startDate: new Date(), tradeLimit: 50 },
   });
 
-  const payload = { userId: user.id, email: user.email, role: user.role };
+  const payload = { userId: user._id.toString(), email: user.email, role: user.role };
   const accessToken = generateAccessToken(payload);
   const refreshToken = generateRefreshToken(payload);
 
-  await prisma.refreshToken.create({
-    data: {
-      userId: user.id,
-      token: refreshToken,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-    },
+  await RefreshToken.create({
+    userId: user._id,
+    token: refreshToken,
+    expiresAt: new Date(Date.now() + REFRESH_TTL),
   });
 
   res.status(201).json({
     success: true,
     message: 'Account created successfully',
-    data: { user, accessToken, refreshToken },
+    data: {
+      user: { id: user._id, name: user.name, email: user.email, role: user.role },
+      accessToken,
+      refreshToken,
+    },
   });
 };
 
-// ─── Login ───────────────────────────────────────────────────────────────────
+// ─── Login ────────────────────────────────────────────────────────────────────
 export const login = async (req: Request, res: Response): Promise<void> => {
   const { email, password } = req.body;
 
-  const user = await prisma.user.findUnique({
-    where: { email },
-    select: { id: true, name: true, email: true, role: true, passwordHash: true },
-  });
-
+  const user = await User.findOne({ email: email.toLowerCase() }).select('+passwordHash');
   if (!user || !user.passwordHash) throw new AuthError('Invalid email or password');
 
   const isValid = await comparePasswords(password, user.passwordHash);
   if (!isValid) throw new AuthError('Invalid email or password');
 
-  const payload = { userId: user.id, email: user.email, role: user.role };
+  const payload = { userId: user._id.toString(), email: user.email, role: user.role };
   const accessToken = generateAccessToken(payload);
   const refreshToken = generateRefreshToken(payload);
 
-  await prisma.refreshToken.create({
-    data: {
-      userId: user.id,
-      token: refreshToken,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-    },
+  await RefreshToken.create({
+    userId: user._id,
+    token: refreshToken,
+    expiresAt: new Date(Date.now() + REFRESH_TTL),
   });
-
-  const { passwordHash: _, ...userWithoutPassword } = user;
 
   res.json({
     success: true,
     message: 'Login successful',
-    data: { user: userWithoutPassword, accessToken, refreshToken },
+    data: {
+      user: { id: user._id, name: user.name, email: user.email, role: user.role, subscription: user.subscription, avatarUrl: user.avatarUrl },
+      accessToken,
+      refreshToken,
+    },
   });
 };
 
-// ─── Refresh Token ───────────────────────────────────────────────────────────
+// ─── Refresh Token ────────────────────────────────────────────────────────────
 export const refreshToken = async (req: Request, res: Response): Promise<void> => {
   const { refreshToken: token } = req.body;
   if (!token) throw new AuthError('Refresh token required');
 
   const payload = verifyRefreshToken(token);
 
-  const storedToken = await prisma.refreshToken.findUnique({ where: { token } });
-  if (!storedToken || storedToken.expiresAt < new Date()) {
-    throw new AuthError('Invalid or expired refresh token');
-  }
+  const stored = await RefreshToken.findOne({ token });
+  if (!stored || stored.expiresAt < new Date()) throw new AuthError('Invalid or expired refresh token');
 
-  await prisma.refreshToken.delete({ where: { token } });
+  await RefreshToken.deleteOne({ token });
 
-  const newAccessToken = generateAccessToken({
+  const newPayload = { userId: payload.userId, email: payload.email, role: payload.role };
+  const newAccessToken = generateAccessToken(newPayload);
+  const newRefreshToken = generateRefreshToken(newPayload);
+
+  await RefreshToken.create({
     userId: payload.userId,
-    email: payload.email,
-    role: payload.role,
-  });
-  const newRefreshToken = generateRefreshToken({
-    userId: payload.userId,
-    email: payload.email,
-    role: payload.role,
+    token: newRefreshToken,
+    expiresAt: new Date(Date.now() + REFRESH_TTL),
   });
 
-  await prisma.refreshToken.create({
-    data: {
-      userId: payload.userId,
-      token: newRefreshToken,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-    },
-  });
-
-  res.json({
-    success: true,
-    data: { accessToken: newAccessToken, refreshToken: newRefreshToken },
-  });
+  res.json({ success: true, data: { accessToken: newAccessToken, refreshToken: newRefreshToken } });
 };
 
-// ─── Logout ──────────────────────────────────────────────────────────────────
+// ─── Logout ───────────────────────────────────────────────────────────────────
 export const logout = async (req: Request, res: Response): Promise<void> => {
   const { refreshToken: token } = req.body;
-  if (token) {
-    await prisma.refreshToken.deleteMany({ where: { token } });
-  }
+  if (token) await RefreshToken.deleteOne({ token });
   res.json({ success: true, message: 'Logged out successfully' });
 };
 
-// ─── Get Profile ─────────────────────────────────────────────────────────────
+// ─── Get Profile ──────────────────────────────────────────────────────────────
 export const getProfile = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  const user = await prisma.user.findUnique({
-    where: { id: req.user!.userId },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      role: true,
-      avatarUrl: true,
-      createdAt: true,
-      profile: true,
-      subscription: { include: { plan: true } },
-    },
-  });
-
+  const user = await User.findById(req.user!.userId).select('-passwordHash');
   if (!user) throw new NotFoundError('User');
-
   res.json({ success: true, data: user });
 };
 
 // ─── Update Profile ───────────────────────────────────────────────────────────
 export const updateProfile = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  const { name, avatarUrl, ...profileData } = req.body;
+  const { name, avatarUrl, ...profileFields } = req.body;
 
-  const user = await prisma.user.update({
-    where: { id: req.user!.userId },
-    data: {
-      ...(name && { name }),
-      ...(avatarUrl && { avatarUrl }),
-      profile: { update: profileData },
-    },
-    select: {
-      id: true, name: true, email: true, role: true, avatarUrl: true,
-      profile: true,
-    },
-  });
+  const updateObj: any = {};
+  if (name) updateObj.name = name;
+  if (avatarUrl) updateObj.avatarUrl = avatarUrl;
+  Object.keys(profileFields).forEach(k => { updateObj[`profile.${k}`] = profileFields[k]; });
+
+  const user = await User.findByIdAndUpdate(
+    req.user!.userId,
+    { $set: updateObj },
+    { new: true, select: '-passwordHash' }
+  );
 
   res.json({ success: true, data: user });
 };
-
-// ─── Helper ───────────────────────────────────────────────────────────────────
-async function getFreePlanId(): Promise<string> {
-  let plan = await prisma.subscriptionPlan.findUnique({ where: { name: 'free' } });
-  if (!plan) {
-    plan = await prisma.subscriptionPlan.create({
-      data: {
-        name: 'free',
-        displayName: 'Free',
-        price: 0,
-        billingCycle: 'MONTHLY',
-        tradeLimit: 50,
-        features: { trades: 50, analytics: 'basic', ai: false, reports: false },
-      },
-    });
-  }
-  return plan.id;
-}
